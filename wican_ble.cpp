@@ -395,17 +395,25 @@ int do_open(const char *address, const char *name, char *err, int err_len)
         return 0;
     }
 
+    /* Register the drop callback before publishing the link, then look
+     * once more. A disconnect that lands in between still takes rx_kill,
+     * which sets the dead flag and the wake under the same lock the
+     * reader holds across its empty-check and ResetEvent. */
+    InterlockedExchange(&g_link_up, 1);
     g_tok_conn = g_device.ConnectionStatusChanged([](BluetoothLEDevice const& sender, winrt::Windows::Foundation::IInspectable const&) {
         try {
             if (!InterlockedCompareExchange(&g_link_up, 0, 0)) return;
-            if (sender.ConnectionStatus() == BluetoothConnectionStatus::Disconnected) {
-                InterlockedExchange(&g_dead, 1);
-                if (g_rx_ev) SetEvent(g_rx_ev);
-            }
+            if (sender.ConnectionStatus() == BluetoothConnectionStatus::Disconnected)
+                rx_kill();
         } catch (...) {
         }
     });
-    InterlockedExchange(&g_link_up, 1);
+    if (g_device.ConnectionStatus() == BluetoothConnectionStatus::Disconnected) {
+        set_ble_err(err, err_len, ERR_UNPAIRED);
+        release_link();
+        rx_kill();
+        return 0;
+    }
     return 1;
 }
 
