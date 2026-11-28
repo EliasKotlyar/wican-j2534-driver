@@ -5,7 +5,9 @@
 ;   2. registers the device under PassThruSupport.04.04 in BOTH registry
 ;      views (WOW6432Node for 32-bit tools + native for 64-bit tools)
 ;   3. writes the DLL's Host/Port config, asking the user which transport
-;      they use (USB = 192.168.82.1, SoftAP = 192.168.80.1, or a custom IP)
+;      they use (USB = 192.168.82.1, SoftAP = 192.168.80.1, a custom IP,
+;      or Bluetooth LE). Pairing is done in the WiCAN J2534 Configurator;
+;      this installer does not write BleAddress and does not delete the key.
 ;   4. provides a normal Add/Remove Programs uninstall that deletes the
 ;      keys again
 ;   5. creates the driver's log folder (Public Documents\WiCAN, 1.4) and a
@@ -126,13 +128,14 @@ begin
   TransportPage := CreateInputOptionPage(wpSelectDir,
     'Connection to the WiCAN',
     'How is this PC connected to the WiCAN?',
-    'This sets the IP address the driver uses to reach the WiCAN. ' +
+    'This sets how the driver reaches the WiCAN. ' +
     'You can change it later by re-running this installer.',
     True, False);
   TransportPage.Add('USB cable, network (recommended, 192.168.82.1): on the WiCAN set Connector role = Device, USB device class = CDC-NCM');
   TransportPage.Add('USB cable, COM port (found automatically): on the WiCAN set Connector role = Device, USB device class = CDC serial');
   TransportPage.Add('WiCAN WiFi hotspot - this PC joins the WiCAN''s own WiFi network (192.168.80.1)');
   TransportPage.Add('Other - the WiCAN is on my WiFi/LAN, I''ll enter its IP address');
+  TransportPage.Add('Bluetooth LE - pair the WiCAN in the WiCAN J2534 Configurator; the driver uses that paired device');
   TransportPage.SelectedValueIndex := 0;
 
   HostPage := CreateInputQueryPage(TransportPage.ID,
@@ -149,6 +152,9 @@ begin
   if RegQueryStringValue(HKLM32, 'SOFTWARE\WiCAN\J2534', 'Transport', ExistingTransport) and
      (CompareText(ExistingTransport, 'serial') = 0) then
     TransportPage.SelectedValueIndex := 1
+  else if RegQueryStringValue(HKLM32, 'SOFTWARE\WiCAN\J2534', 'Transport', ExistingTransport) and
+     (CompareText(ExistingTransport, 'ble') = 0) then
+    TransportPage.SelectedValueIndex := 4
   else if RegQueryStringValue(HKLM32, 'SOFTWARE\WiCAN\J2534', 'Host', ExistingHost) and
      (ExistingHost <> '') then
   begin
@@ -201,6 +207,7 @@ begin
     0: Result := HostUsb;
     1: Result := HostAp;   { serial: Host is the unused TCP fallback }
     2: Result := HostAp;
+    4: Result := HostAp;   { ble: Host is the unused TCP fallback }
   else
     Result := Trim(HostPage.Values[0]);
   end;
@@ -216,10 +223,12 @@ end;
 
 function GetTransport(Param: string): string;
 begin
-  if TransportPage.SelectedValueIndex = 1 then
-    Result := 'serial'
+  case TransportPage.SelectedValueIndex of
+    1: Result := 'serial';
+    4: Result := 'ble';
   else
     Result := 'tcp';
+  end;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
@@ -229,6 +238,8 @@ var
 begin
   if TransportPage.SelectedValueIndex = 1 then
     Where := 'USB COM port (auto-detected by the driver)'
+  else if TransportPage.SelectedValueIndex = 4 then
+    Where := 'Bluetooth LE (the paired device is chosen in the WiCAN J2534 Configurator)'
   else
     Where := GetHost('') + ':' + GetPort('');
   Result := MemoDirInfo + NewLine + NewLine +
