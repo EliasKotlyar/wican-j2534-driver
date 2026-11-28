@@ -2,7 +2,8 @@
 
 The WiCAN PRO can act as an **SAE J2534-1 (04.04) PassThru interface**:
 any Windows J2534 diagnostic or reflash application talks to a vehicle's
-CAN bus **through the WiCAN**, over WiFi or USB. This manual covers
+CAN bus **through the WiCAN**, over WiFi, USB, or a paired Bluetooth LE
+link. This manual covers
 installing the driver, connecting the WiCAN to your PC, using it from a
 diagnostic tool, the safety gates, and troubleshooting.
 
@@ -118,7 +119,8 @@ WriteMsgs/ReadMsgs.
 - A Windows PC (10/11). Most OEM J2534 apps are **32-bit** and load a
   32-bit driver — the WiCAN DLL is 32-bit; keep that in mind for the
   registry (§5).
-- A way to connect the PC to the WiCAN (WiFi or USB — §4).
+- A way to connect the PC to the WiCAN (WiFi, USB, or a paired Bluetooth
+  LE link — §4).
 - A vehicle (or an ECU, or an ECU simulator: §9) on the WiCAN CAN bus.
 - Admin rights once, to import the driver registration.
 
@@ -162,6 +164,7 @@ Pick **one** transport. The only thing that changes downstream is the
 | **WiFi station** (shop LAN) | WiCAN joins your network | WiCAN's LAN IP (from your router / the Status screen) |
 | **USB cable, network** (most reliable) | On the WiCAN's USB page set "Connector role" to Device and "USB device class" to CDC-NCM, submit (it restarts), plug USB into the PC | **`192.168.82.1`** (the USB link) |
 | **USB cable, COM port** | On the WiCAN's USB page set "Connector role" to Device and "USB device class" to CDC serial, submit (it restarts), plug USB into the PC | *(no IP: a serial COM port, found automatically)* |
+| **Bluetooth LE** | Pair the WiCAN with this PC first. The driver does not pair. Enable the J2534 server and reboot so the device advertises FFF5 and FFF6. | *(no IP: registry `Transport` = `ble` and `BleAddress`, or `BleName` when the address is empty)* |
 | **USB-Ethernet (host)** | A USB-Ethernet adapter on WiCAN's host port to your LAN | WiCAN's wired uplink IP |
 
 **USB-device (NCM) is the recommended path.** After setting NCM mode and
@@ -172,6 +175,16 @@ serves DHCP on the link — your PC gets `192.168.82.2`, WiCAN is
 
 > **Important:** the USB-device link is `192.168.82.1`, **not** the
 > `192.168.80.1` AP default. Use the right IP for your transport.
+
+Bluetooth LE carries the same bytes as TCP and the COM port, on
+characteristics FFF6 (PC to WiCAN) and FFF5 (WiCAN to PC). Those two
+exist only after `j2534_server` is enabled and the WiCAN has rebooted.
+The driver does not pair: pair the WiCAN with the WiCAN J2534 Configurator
+first, then set `BleAddress` to `AA:BB:CC:DD:EE:FF` (or `BleName` if you
+leave the address empty). If it is not paired or not in range, opening
+the device says so. The firmware's BLE HELLO takes about 200–300 ms, so
+a tool with a 50 ms UDS P2 may need `WriteWait` = 1 or a higher P2. That
+knob is the one in §5c; the driver does not change how writes are queued.
 
 ---
 
@@ -248,13 +261,19 @@ Windows Registry Editor Version 5.00
 ### 5c. How the DLL finds the WiCAN (resolution order)
 
 1. Environment: `WICAN_J2534_COM` (`COM7`, or `auto` to search by USB
-   id): forces the **serial** transport
-2. Environment: `WICAN_J2534_HOST` / `WICAN_J2534_PORT` (a `COMn` value
-   in `Host` selects serial too)
-3. Registry: `HKLM\SOFTWARE\WiCAN\J2534` → `Transport` (`tcp`/`serial`),
-   `ComPort` (`COMn` or `auto`), `Host`, `Port`
+   id): forces the **serial** transport (this one wins over the rest)
+2. Environment: `WICAN_J2534_BLE` (a Bluetooth address
+   `AA:BB:CC:DD:EE:FF`, or the name the WiCAN advertises): forces
+   **Bluetooth LE**, and clears a serial choice, unless
+   `WICAN_J2534_COM` is also set
+3. Environment: `WICAN_J2534_HOST` / `WICAN_J2534_PORT` (a `COMn` value
+   in `Host` selects serial too). Host forces TCP when `WICAN_J2534_BLE`
+   is not set.
+4. Registry: `HKLM\SOFTWARE\WiCAN\J2534` → `Transport`
+   (`tcp`/`serial`/`ble`), `BleAddress`, `BleName` (only when
+   `BleAddress` is empty), `ComPort` (`COMn` or `auto`), `Host`, `Port`
    (the `WOW6432Node` copy for 32-bit apps)
-4. Compiled default: TCP `192.168.80.1:6809`
+5. Compiled default: TCP `192.168.80.1:6809`
 
 So you can override the target quickly with an environment variable
 without touching the registry. In serial mode with `ComPort=auto` the
@@ -286,7 +305,7 @@ Any J2534 tool works the same way. Below is the flow using the free
    see:
    - Supported Protocols: `CAN, ISO15765`
    - Device Firmware Version: `WiCAN v6`
-   - J2534 DLL Version: `WiCAN J2534 1.10`
+   - J2534 DLL Version: `WiCAN J2534 1.11`
    - SAE J2534 API Version: `04.04`
 3. **Connect.** Protocol **ISO15765**, Baud **500000**, Connect. →
    `PassThruConnect`.

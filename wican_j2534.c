@@ -13,20 +13,29 @@
  * wican_j2534.c: SAE J2534 PassThru DLL for WiCAN.
  *
  * Translates the J2534 API into the WiCAN wire protocol (wican_wire.h)
- * over one of two transports carrying the same framed protocol:
+ * over one of three transports carrying the same framed protocol:
  *   - TCP: WiCAN reachable by IP, WiFi (STA or the device AP),
  *     USB-Ethernet, or USB device NCM/RNDIS.
  *   - Serial: WiCAN as a USB CDC-ACM virtual COM port
  *     (usb_host_manager.role=device, device_class=cdc; VID 16D0 PID 1263).
+ *   - BLE: a paired Bluetooth LE link. Writes go to FFF6 and indications
+ *     on FFF5 are the byte stream back (each ATT payload is a slice, not
+ *     a frame). The DLL does not pair. FFF5 and FFF6 exist only while
+ *     j2534_server is enabled. FFF1/FFF2, the legacy ELM pipe, are not used.
  *
  * Target resolution (priority):
- *   - env WICAN_J2534_COM = COMn | auto        -> serial
- *   - env WICAN_J2534_HOST / WICAN_J2534_PORT  -> TCP (COMn value -> serial)
- *   - registry HKLM\SOFTWARE\WiCAN\J2534 :
- *       Transport (REG_SZ "tcp"|"serial"), ComPort (REG_SZ, ""/"auto" =
- *       find by USB VID/PID), Host (REG_SZ; "COMn" -> serial), Port (DWORD),
- *       LogFile (REG_SZ, optional)
- *   - default 192.168.80.1 : 6809  (WiCAN SoftAP gateway)
+ *   1. env WICAN_J2534_COM = COMn | auto        -> serial (strongest)
+ *   2. env WICAN_J2534_BLE = address | name     -> ble (clears serial,
+ *      unless WICAN_J2534_COM is also set)
+ *   3. env WICAN_J2534_HOST / WICAN_J2534_PORT  -> TCP (COMn value -> serial)
+ *   4. registry HKLM\SOFTWARE\WiCAN\J2534 :
+ *        Transport (REG_SZ "tcp"|"serial"|"ble"),
+ *        BleAddress (REG_SZ "AA:BB:CC:DD:EE:FF"),
+ *        BleName (REG_SZ, used only when BleAddress is empty),
+ *        ComPort (REG_SZ, ""/"auto" = find by USB VID/PID),
+ *        Host (REG_SZ; "COMn" -> serial), Port (DWORD),
+ *        LogFile (REG_SZ, optional), WriteWait (DWORD)
+ *   5. default 192.168.80.1 : 6809  (WiCAN SoftAP gateway)
  *
  * Driver log (on by default since 1.4): one line per API call, every
  * message's bytes in full both ways, at %PUBLIC%\Documents\WiCAN\
@@ -37,7 +46,8 @@
  * RX model: WiCAN pushes RX_MSG frames; one reader thread owns the
  * transport read side and dispatches: ACK frames wake the pending
  * request (an event), RX_MSG frames go to a per-channel ring that
- * PassThruReadMsgs drains (networked-J2534 pattern; identical over serial).
+ * PassThruReadMsgs drains (networked-J2534 pattern; identical over
+ * serial and BLE).
  *
  * Messages are copied verbatim both ways: the ISO15765 layout (the 4-byte
  * CAN id first, then the payload, SAE J2534-1) is the device's business
@@ -49,6 +59,11 @@
  * answers, requests serialized across threads. An empty read stays
  * ERR_BUFFER_EMPTY whatever the Timeout: udsoncan's released reader takes
  * ERR_TIMEOUT as data.
+ *
+ * 1.11 (2026-11-28): Bluetooth LE is a third transport. The reader thread
+ * and transact() are unchanged: they already own a byte stream, and BLE
+ * only has to present one (wican_ble.cpp, on its own thread, because the
+ * host that loaded this DLL may be an STA).
  *
  * 1.10 (2026-11-18): the return codes are SAE J2534-1's numbers (the
  * seven from ERR_MSG_PROTOCOL_ID on were one too low, ERR_DEVICE_IN_USE
@@ -78,6 +93,26 @@
 
 #include "j2534.h"
 #include "wican_wire.h"
+#include "wican_ble.h"
+
+#ifndef WICAN_HAVE_BLE
+#define WICAN_HAVE_BLE 0
+#endif
+#if !WICAN_HAVE_BLE
+int wican_ble_open(const char *address, const char *name, char *err, int err_len)
+{
+    (void)address; (void)name;
+    if (err && err_len > 0) {
+        strncpy(err, "BLE transport requires the MSVC build of this DLL", (size_t)err_len - 1);
+        err[err_len - 1] = 0;
+    }
+    return 0;
+}
+void wican_ble_shutdown(void) {}
+void wican_ble_close(void) {}
+int wican_ble_read(unsigned char *b, int n) { (void)b; (void)n; return 0; }
+int wican_ble_write(const unsigned char *b, int n) { (void)b; (void)n; return 0; }
+#endif
 
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
@@ -86,7 +121,7 @@
 
 #define J2534_MAX_CH  8
 #define RX_RING       256
-#define DLL_VERSION   "WiCAN J2534 1.10"
+#define DLL_VERSION   "WiCAN J2534 1.11"
 /* longer than the device's longest WRITE (a multi-frame send at a slow
  * STmin is capped at 5.5 s on the device side) */
 #define ACK_WAIT_MS   8000
@@ -113,6 +148,7 @@ typedef struct {
 typedef struct {
     SOCKET sock;
     int    is_serial;
+    int    is_ble;            /* Bluetooth LE. Both 0 means TCP. Never both. */
     HANDLE hcom;              /* CDC-ACM COM port (overlapped) */
     HANDLE rd_ev, wr_ev;      /* per-direction OVERLAPPED events */
     volatile int connected;
@@ -388,6 +424,7 @@ static HANDLE com_autodiscover(char *found, int flen)
 
 static int io_read_all(unsigned char *b, int n)
 {
+    if (g_dev.is_ble) return wican_ble_read(b, n);
     if (!g_dev.is_serial) return recv_all(g_dev.sock, b, n);
     int got = 0;
     while (got < n) {
@@ -405,6 +442,7 @@ static int io_read_all(unsigned char *b, int n)
 
 static int io_write_all(const unsigned char *b, int n)
 {
+    if (g_dev.is_ble) return wican_ble_write(b, n);
     if (!g_dev.is_serial) return send_all(g_dev.sock, b, n);
     int put = 0;
     while (put < n) {
@@ -739,11 +777,14 @@ static DWORD WINAPI flusher_thread(LPVOID arg)
 
 typedef struct {
     int  write_wait;  /* 1.6: every PassThruWriteMsgs waits for the device's ACK */
-    int  serial;      /* 1 = CDC-ACM COM port, 0 = TCP */
+    int  serial;      /* 1 = CDC-ACM COM port */
+    int  ble;         /* 1 = Bluetooth LE. serial and ble are never both set. */
     char com[16];     /* "COM7"; "" = auto-discover by USB VID/PID */
     char host[128];
     unsigned short port;
     char log[260];    /* debug log file; "" = off */
+    char ble_addr[32];
+    char ble_name[128];
 } target_t;
 
 /* "COM<digits>" (case-insensitive)? Lets Host / WICAN_J2534_HOST name a
@@ -752,6 +793,24 @@ static int is_com_name(const char *s)
 {
     return (s[0]=='C'||s[0]=='c') && (s[1]=='O'||s[1]=='o') &&
            (s[2]=='M'||s[2]=='m') && s[3] >= '0' && s[3] <= '9';
+}
+
+/* "AA:BB:CC:DD:EE:FF" or the same with dashes. Anything else that
+ * WICAN_J2534_BLE holds is an advertised name. */
+static int looks_like_ble_addr(const char *s)
+{
+    unsigned v[6];
+    char sep[5];
+    int i;
+    if (!s || strlen(s) != 17) return 0;
+    if (sscanf(s, "%2x%c%2x%c%2x%c%2x%c%2x%c%2x",
+               &v[0], &sep[0], &v[1], &sep[1], &v[2], &sep[2],
+               &v[3], &sep[3], &v[4], &sep[4], &v[5]) != 11)
+        return 0;
+    if (sep[0] != ':' && sep[0] != '-') return 0;
+    for (i = 1; i < 5; i++) if (sep[i] != sep[0]) return 0;
+    for (i = 0; i < 6; i++) if (v[i] > 0xFF) return 0;
+    return 1;
 }
 
 static void resolve_target(target_t *t)
@@ -772,8 +831,13 @@ static void resolve_target(target_t *t)
         sz = sizeof(tr);
         RegQueryValueExA(k, "Transport", NULL, &type, (LPBYTE)tr, &sz);
         if (_stricmp(tr, "serial") == 0) t->serial = 1;
+        else if (_stricmp(tr, "ble") == 0) t->ble = 1;
         sz = sizeof(t->com);
         RegQueryValueExA(k, "ComPort", NULL, &type, (LPBYTE)t->com, &sz);
+        sz = sizeof(t->ble_addr);
+        RegQueryValueExA(k, "BleAddress", NULL, &type, (LPBYTE)t->ble_addr, &sz);
+        sz = sizeof(t->ble_name);
+        RegQueryValueExA(k, "BleName", NULL, &type, (LPBYTE)t->ble_name, &sz);
         sz = sizeof(t->log);
         RegQueryValueExA(k, "LogFile", NULL, &type, (LPBYTE)t->log, &sz);
         DWORD ww = 0; sz = sizeof(ww);
@@ -783,23 +847,35 @@ static void resolve_target(target_t *t)
     }
     if ((e = getenv("WICAN_J2534_WRITE_WAIT"))) t->write_wait = atoi(e) != 0;
     t->host[sizeof(t->host)-1] = 0; t->com[sizeof(t->com)-1] = 0; t->log[sizeof(t->log)-1] = 0;
+    t->ble_addr[sizeof(t->ble_addr)-1] = 0; t->ble_name[sizeof(t->ble_name)-1] = 0;
     if (is_com_name(t->host)) {          /* Host="COM7" shorthand */
-        t->serial = 1;
+        t->serial = 1; t->ble = 0;
         strncpy(t->com, t->host, sizeof(t->com)-1);
     }
 
     if ((e = getenv("WICAN_J2534_HOST"))) {
         if (is_com_name(e)) {
-            t->serial = 1;
+            t->serial = 1; t->ble = 0;
             strncpy(t->com, e, sizeof(t->com)-1); t->com[sizeof(t->com)-1]=0;
         } else {
-            t->serial = 0;
+            t->serial = 0; t->ble = 0;
             strncpy(t->host, e, sizeof(t->host)-1); t->host[sizeof(t->host)-1]=0;
         }
     }
     if ((e = getenv("WICAN_J2534_PORT"))) { int p = atoi(e); if (p>0) t->port = (unsigned short)p; }
+    if ((e = getenv("WICAN_J2534_BLE")) && e[0] && !getenv("WICAN_J2534_COM")) {
+        /* Forces BLE and clears serial. COM, applied next, stays stronger. */
+        t->serial = 0; t->ble = 1;
+        if (looks_like_ble_addr(e)) {
+            strncpy(t->ble_addr, e, sizeof(t->ble_addr)-1); t->ble_addr[sizeof(t->ble_addr)-1]=0;
+            t->ble_name[0] = 0;
+        } else {
+            t->ble_addr[0] = 0;
+            strncpy(t->ble_name, e, sizeof(t->ble_name)-1); t->ble_name[sizeof(t->ble_name)-1]=0;
+        }
+    }
     if ((e = getenv("WICAN_J2534_COM"))) {  /* strongest: force serial */
-        t->serial = 1;
+        t->serial = 1; t->ble = 0;
         strncpy(t->com, e, sizeof(t->com)-1); t->com[sizeof(t->com)-1]=0;
     }
     if ((e = getenv("WICAN_J2534_LOG"))) {
@@ -811,7 +887,9 @@ static void resolve_target(target_t *t)
 /* Stop the reader and close whichever transport is up. TCP: close the
  * socket first to unblock recv(). Serial: the reader's ReadFile returns
  * within its 100 ms timeout, so wait for the thread BEFORE closing the
- * handle it reads from; drop DTR so the firmware ends the session. */
+ * handle it reads from; drop DTR so the firmware ends the session.
+ * BLE: shutdown wakes the blocked read, the reader is joined, and only
+ * then are the WinRT objects released (they live on the BLE worker). */
 static void transport_teardown(void)
 {
     g_dev.reader_run = 0; g_dev.connected = 0;
@@ -820,7 +898,11 @@ static void transport_teardown(void)
         WaitForSingleObject(g_dev.flusher, 1000); CloseHandle(g_dev.flusher); g_dev.flusher = NULL;
     }
     if (g_dev.timer_up) { timeEndPeriod(1); g_dev.timer_up = 0; }
-    if (g_dev.is_serial) {
+    if (g_dev.is_ble) {
+        wican_ble_shutdown();
+        if (g_dev.reader) { WaitForSingleObject(g_dev.reader, 1500); CloseHandle(g_dev.reader); }
+        wican_ble_close();
+    } else if (g_dev.is_serial) {
         if (g_dev.reader) { WaitForSingleObject(g_dev.reader, 1500); CloseHandle(g_dev.reader); }
         if (g_dev.hcom && g_dev.hcom != INVALID_HANDLE_VALUE) {
             EscapeCommFunction(g_dev.hcom, CLRDTR);
@@ -863,7 +945,17 @@ J2534_API PassThruOpen(const void *pName, unsigned long *pDeviceID)
     memset(&g_dev, 0, sizeof(g_dev));
     g_dev.write_wait = tgt.write_wait;
 
-    if (tgt.serial) {
+    if (tgt.ble) {
+        char berr[256];
+        const char *who = tgt.ble_addr[0] ? tgt.ble_addr
+                          : tgt.ble_name[0] ? tgt.ble_name : "(none)";
+        if (!wican_ble_open(tgt.ble_addr, tgt.ble_name, berr, (int)sizeof(berr))) {
+            set_err(berr[0] ? berr : "BLE connect failed");
+            log_line("PassThruOpen: ble %s: %s", who, g_last_error);
+            return ERR_DEVICE_NOT_CONNECTED;
+        }
+        g_dev.is_ble = 1;
+    } else if (tgt.serial) {
         HANDLE h = tgt.com[0] ? com_open(tgt.com)
                               : com_autodiscover(tgt.com, sizeof(tgt.com));
         if (h == INVALID_HANDLE_VALUE) {
@@ -953,13 +1045,17 @@ J2534_API PassThruOpen(const void *pName, unsigned long *pDeviceID)
     g_open = 1;
     if (pDeviceID) *pDeviceID = dev ? dev : 1;
     set_err("no error");
-    log_line("PassThruOpen: %s %s%s: ok, wire v%lu%s, device %lu (" DLL_VERSION "); log %s",
-             tgt.serial ? "serial" : "tcp", tgt.serial ? tgt.com : tgt.host,
-             tgt.serial ? "" : "", result,
-             g_dev.wire_ver >= 2 ? "" : " (a firmware before wire version 2: its status numbers are turned into SAE's here, "
-                                        "and it does not report lost messages)",
-             dev ? dev : 1,
-             g_log ? g_log_path : "off (OutputDebugString only)");
+    {
+        const char *kind = tgt.ble ? "ble" : tgt.serial ? "serial" : "tcp";
+        const char *where = tgt.ble ? (tgt.ble_addr[0] ? tgt.ble_addr : tgt.ble_name)
+                                    : tgt.serial ? tgt.com : tgt.host;
+        log_line("PassThruOpen: %s %s: ok, wire v%lu%s, device %lu (" DLL_VERSION "); log %s",
+                 kind, where, result,
+                 g_dev.wire_ver >= 2 ? "" : " (a firmware before wire version 2: its status numbers are turned into SAE's here, "
+                                            "and it does not report lost messages)",
+                 dev ? dev : 1,
+                 g_log ? g_log_path : "off (OutputDebugString only)");
+    }
     return STATUS_NOERROR;
 }
 

@@ -4,12 +4,17 @@ A Windows SAE J2534-1 (04.04) pass-through driver for WiCAN. It lets any
 J2534 application (OEM diagnostic/reflash tools, OpenPort-style utilities)
 drive a vehicle's CAN bus **through WiCAN**. The DLL translates the ~14
 `PassThru*` calls into WiCAN's wire protocol (`wican_wire.h`) over one of
-two transports to the firmware's `j2534_server`:
+three transports to the firmware's `j2534_server`:
 
 - **TCP**: WiFi (STA or the WiCAN AP), USB-Ethernet, USB device NCM/RNDIS.
 - **Serial**: WiCAN as a USB CDC-ACM virtual COM port
   (`device_class=cdc`, VID 16D0 PID 1263), the Tactrix-style COM-port
   J2534 device. The DLL can auto-discover the port by USB VID/PID.
+- **Bluetooth LE**: the same framed bytes on a link that is already
+  paired. The PC writes the stream to characteristic FFF6 and the WiCAN
+  indicates it back on FFF5. The DLL does not pair, and it does not use
+  FFF1/FFF2 (that is the legacy ELM/SLCAN pipe). FFF5 and FFF6 are
+  present only while `j2534_server` is enabled, after a reboot.
 
 > **Use at your own risk.** The driver forwards whatever a J2534
 > application sends to the vehicle, ECU reprogramming included, and
@@ -64,6 +69,26 @@ answers the flag `ERR_INVALID_MSG`. Driver 1.10 needs no change for it
 (the firmware's `.\test.ps1 j2534ext` calls the DLL like an application).
 
 ## Versions
+
+- **1.11 (2026-11-28)**: Bluetooth LE is a third transport, beside TCP and
+  USB serial. The bytes are the framed wire protocol this DLL already
+  speaks (`wican_wire.h`, magic `0x4A35`): the PC writes them to FFF6 in
+  chunks, with a response so Windows does not drop a command, and the
+  WiCAN indicates the stream back on FFF5. An ATT payload is a slice of
+  that stream, not a frame of its own. The reader thread reassembles by
+  the header's length, as it does for TCP and serial. FFF5 and FFF6 exist
+  only while `j2534_server` is enabled (the device reboots into that); a
+  missing FFF5 is reported as such. The DLL does not pair. The link has
+  to be bonded already, which the WiCAN J2534 Configurator does; if the
+  WiCAN is not paired or not in range, `PassThruOpen` says so. Registry:
+  `Transport` = `ble`, `BleAddress` = `AA:BB:CC:DD:EE:FF`, and `BleName`
+  when the address is empty (the DLL scans about 8 seconds for that
+  advertised name). `WICAN_J2534_BLE` forces BLE unless `WICAN_J2534_COM`
+  is also set. A dropped link fails the read the way a TCP close does,
+  and the firmware then implicit-closes the session. The WiCAN's BLE
+  HELLO is about 200–300 ms, so a tool with a 50 ms UDS P2 may need
+  registry `WriteWait` = 1 or a higher P2 (the 1.6 note). The DLL calls
+  itself 1.11. BLE is in the MSVC build; a MinGW build says it is not.
 
 - **Not released yet (after 1.10)**: two texts of `PassThruGetLastError`
   only, no change to a call. `ERR_INVALID_MSG` no longer says extended
@@ -332,16 +357,22 @@ The tool's device picker now lists **WiCAN**.
 
 ## Pointing the DLL at WiCAN
 
-The DLL resolves the target in this order (strongest last wins):
+The DLL resolves the target in this order (first match wins):
 
 1. env `WICAN_J2534_COM` = `COMn` or `auto` → **serial** (strongest)
-2. env `WICAN_J2534_HOST` / `WICAN_J2534_PORT` → TCP (a `COMn` value
-   selects serial instead)
-3. registry `HKLM\SOFTWARE\WiCAN\J2534`:
-   `Transport` (REG_SZ `tcp`|`serial`), `ComPort` (REG_SZ `COMn`, empty
-   or `auto` = discover by USB VID 16D0 PID 1263), `Host` (REG_SZ; a
-   `COMn` value selects serial), `Port` (DWORD)
-4. default `192.168.80.1:6809` (the WiCAN SoftAP gateway)
+2. env `WICAN_J2534_BLE` = a Bluetooth address (`AA:BB:CC:DD:EE:FF`,
+   dashes work too) or an advertised name → **Bluetooth LE**. This
+   clears a serial choice unless `WICAN_J2534_COM` is also set.
+3. env `WICAN_J2534_HOST` / `WICAN_J2534_PORT` → TCP (a `COMn` value
+   selects serial instead). Host forces TCP only when `WICAN_J2534_BLE`
+   is not set.
+4. registry `HKLM\SOFTWARE\WiCAN\J2534`:
+   `Transport` (REG_SZ `tcp`|`serial`|`ble`), `BleAddress` (REG_SZ),
+   `BleName` (REG_SZ, used only when `BleAddress` is empty),
+   `ComPort` (REG_SZ `COMn`, empty or `auto` = discover by USB VID 16D0
+   PID 1263), `Host` (REG_SZ; a `COMn` value selects serial), `Port`
+   (DWORD)
+5. default `192.168.80.1:6809` (the WiCAN SoftAP gateway)
 
 Serial auto-discovery walks `HKLM\SYSTEM\CurrentControlSet\Enum\USB\`
 for keys **starting with** `VID_16D0&PID_1263` (prefix match: CDC-ACM
@@ -367,6 +398,15 @@ Typical setups:
   the registry (or `WICAN_J2534_COM=auto`) and the port is found by
   VID/PID: no configuration at all. Firmware side bench-tested by
   `tools/testbench/usb/j2534_serial_test.py` of the firmware repository.
+- **Bluetooth LE**: pair the WiCAN to this PC first (the DLL does not
+  pair; the WiCAN J2534 Configurator does). Set `Transport=ble` and
+  `BleAddress` to the device address, or leave the address empty and set
+  `BleName` to the advertised name. Enable `j2534_server` and reboot:
+  FFF5 and FFF6 are advertised only then. The firmware's BLE HELLO is
+  about 200–300 ms, so a tool whose UDS P2 is 50 ms can time out on the
+  first request. Registry `WriteWait=1`, or a higher P2, is the same knob
+  the 1.6 note describes for a slow link. The DLL does not change the
+  write queue for this.
 
 On the firmware side, enable the server:
 `/api/settings/j2534_server` → `{"enabled":true,"port":6809}` (reboot).
@@ -388,6 +428,7 @@ device will too.
 | file | purpose |
 |---|---|
 | `wican_j2534.c` | the driver implementation (winsock + reader thread) |
+| `wican_ble.h`, `wican_ble.cpp` | Bluetooth LE transport (C++/WinRT; MSVC only) |
 | `j2534.h` | SAE J2534 API types/prototypes |
 | `wican_wire.h` | the WiCAN wire protocol (keep in sync with the firmware) |
 | `wican_j2534.def` | DLL exports |
